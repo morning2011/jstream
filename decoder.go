@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"strconv"
-	"sync/atomic"
 	"unicode/utf16"
 )
 
@@ -140,24 +139,28 @@ func (d *Decoder) Err() error { return d.err }
 // Decode parses the JSON-encoded data and returns an interface value
 func (d *Decoder) decode() {
 	defer close(d.metaCh)
-	d.skipSpaces()
-	for d.remaining() > 0 {
-		_, err := d.emitAny()
-		if err != nil {
-			d.err = err
-			break
+	for {
+		// skipSpaces returns the first non-whitespace byte and leaves it as
+		// the current byte for emitAny. A zero return means the stream has
+		// ended: the final value's last byte may already have been delivered
+		// by the previous skipSpaces call, so the loop must be driven by the
+		// lookahead result rather than a remaining-byte count.
+		if d.skipSpaces() == 0 {
+			return
 		}
-		d.skipSpaces()
+		if _, err := d.emitAny(); err != nil {
+			d.err = err
+			return
+		}
 	}
 }
 
 func (d *Decoder) emitAny() (interface{}, error) {
-	if d.pos >= atomic.LoadInt64(&d.end) {
-		return nil, d.mkError(ErrUnexpectedEOF)
-	}
 	offset := d.pos - 1
 	i, t, err := d.any()
-	if d.willEmit() {
+	// Only deliver a fully parsed record; a failed value terminates the
+	// stream and is reported through Err.
+	if err == nil && d.willEmit() {
 		d.metaCh <- &MetaValue{
 			Offset:    int(offset),
 			Length:    int(d.pos - offset),
@@ -191,7 +194,11 @@ func (d *Decoder) any() (interface{}, ValueType, error) {
 		i, err := d.number()
 		return i, Number, err
 	case '-':
-		if c = d.next(); c < '0' && c > '9' {
+		c = d.next()
+		if c < '0' || c > '9' {
+			if c == 0 {
+				return nil, Unknown, d.mkError(ErrUnexpectedEOF)
+			}
 			return nil, Unknown, d.mkError(ErrSyntax, "in negative numeric literal")
 		}
 		n, err := d.number()
@@ -206,6 +213,9 @@ func (d *Decoder) any() (interface{}, ValueType, error) {
 		if d.next() == 'a' && d.next() == 'l' && d.next() == 's' && d.next() == 'e' {
 			return false, Boolean, nil
 		}
+		if d.eof {
+			return nil, Unknown, d.mkError(ErrUnexpectedEOF)
+		}
 		return nil, Unknown, d.mkError(ErrSyntax, "in literal false")
 	case 't':
 		if d.remaining() < 3 {
@@ -214,6 +224,9 @@ func (d *Decoder) any() (interface{}, ValueType, error) {
 		if d.next() == 'r' && d.next() == 'u' && d.next() == 'e' {
 			return true, Boolean, nil
 		}
+		if d.eof {
+			return nil, Unknown, d.mkError(ErrUnexpectedEOF)
+		}
 		return nil, Unknown, d.mkError(ErrSyntax, "in literal true")
 	case 'n':
 		if d.remaining() < 3 {
@@ -221,6 +234,9 @@ func (d *Decoder) any() (interface{}, ValueType, error) {
 		}
 		if d.next() == 'u' && d.next() == 'l' && d.next() == 'l' {
 			return nil, Null, nil
+		}
+		if d.eof {
+			return nil, Unknown, d.mkError(ErrUnexpectedEOF)
 		}
 		return nil, Unknown, d.mkError(ErrSyntax, "in literal null")
 	case '[':
@@ -337,7 +353,8 @@ func (d *Decoder) u4() rune {
 	return rune(h[0]<<12 + h[1]<<8 + h[2]<<4 + h[3])
 }
 
-// number called by `any` after reading number between 0 to 9
+// number called by `any` after reading the first digit of a numeric literal;
+// the optional '-' prefix is handled by any.
 func (d *Decoder) number() (float64, error) {
 	d.scratch.reset()
 
@@ -347,70 +364,77 @@ func (d *Decoder) number() (float64, error) {
 		isFloat bool
 	)
 
-	// digits first
+	// integer digits
 	switch {
 	case c == '0':
 		d.scratch.add(c)
 		c = d.next()
 	case '1' <= c && c <= '9':
-		for ; c >= '0' && c <= '9'; c = d.next() {
+		for c >= '0' && c <= '9' {
 			n = 10*n + float64(c-'0')
 			d.scratch.add(c)
+			c = d.next()
 		}
 	}
 
-	// . followed by 1 or more digits
+	// '.' followed by 1 or more digits
 	if c == '.' {
 		isFloat = true
 		d.scratch.add(c)
 
-		// first char following must be digit
-		if c = d.next(); c < '0' && c > '9' {
-			return 0, d.mkError(ErrSyntax, "after decimal point in numeric literal")
-		}
-		d.scratch.add(c)
-
-		for {
-			if d.remaining() == 0 {
+		// first char following must be a digit
+		c = d.next()
+		if c < '0' || c > '9' {
+			if c == 0 {
 				return 0, d.mkError(ErrUnexpectedEOF)
 			}
-			if c = d.next(); c < '0' || c > '9' {
-				break
-			}
+			return 0, d.mkError(ErrSyntax, "after decimal point in numeric literal")
+		}
+		for c >= '0' && c <= '9' {
 			d.scratch.add(c)
+			c = d.next()
 		}
 	}
 
-	// e or E followed by an optional - or + and
-	// 1 or more digits.
+	// e or E followed by an optional - or + and 1 or more digits
 	if c == 'e' || c == 'E' {
 		isFloat = true
 		d.scratch.add(c)
 
-		if c = d.next(); c == '+' || c == '-' {
+		c = d.next()
+		if c == '+' || c == '-' {
 			d.scratch.add(c)
-			if c = d.next(); c < '0' || c > '9' {
-				return 0, d.mkError(ErrSyntax, "in exponent of numeric literal")
-			}
-			d.scratch.add(c)
+			c = d.next()
 		}
-		for ; c >= '0' && c <= '9'; c = d.next() {
+		if c < '0' || c > '9' {
+			if c == 0 {
+				return 0, d.mkError(ErrUnexpectedEOF)
+			}
+			return 0, d.mkError(ErrSyntax, "in exponent of numeric literal")
+		}
+		for c >= '0' && c <= '9' {
 			d.scratch.add(c)
+			c = d.next()
 		}
 	}
 
 	if isFloat {
-		var (
-			err error
-			sn  string
-		)
-		sn = string(d.scratch.bytes())
-		if n, err = strconv.ParseFloat(sn, 64); err != nil {
+		sn := string(d.scratch.bytes())
+		parsed, err := strconv.ParseFloat(sn, 64)
+		if err != nil {
 			return 0, err
 		}
+		n = parsed
 	}
 
-	d.back()
+	// c is the first byte after the numeric token (a delimiter or
+	// whitespace) or 0 at EOF. The probe next() that returned a real byte
+	// advanced the window, so undo it to leave the scanner on the last
+	// digit; the caller's skipSpaces re-reads the delimiter. At EOF
+	// next() did not advance and there is nothing to undo.
+	if c != 0 {
+		d.back()
+	}
 	return n, nil
 }
 
@@ -428,6 +452,9 @@ func (d *Decoder) array() ([]interface{}, error) {
 	// look ahead for ] - if the array is empty.
 	if c = d.skipSpaces(); c == ']' {
 		goto out
+	} else if c == 0 {
+		err = d.mkError(ErrUnexpectedEOF)
+		goto out
 	}
 
 scan:
@@ -442,10 +469,15 @@ scan:
 	// next token must be ',' or ']'
 	switch c = d.skipSpaces(); c {
 	case ',':
-		d.skipSpaces()
+		if c = d.skipSpaces(); c == 0 {
+			err = d.mkError(ErrUnexpectedEOF)
+			goto out
+		}
 		goto scan
 	case ']':
 		goto out
+	case 0:
+		err = d.mkError(ErrUnexpectedEOF)
 	default:
 		err = d.mkError(ErrSyntax, "after array element")
 	}
@@ -476,6 +508,9 @@ func (d *Decoder) object() (map[string]interface{}, error) {
 	// if the object has no keys
 	if c = d.skipSpaces(); c == '}' {
 		goto out
+	} else if c == 0 {
+		err = d.mkError(ErrUnexpectedEOF)
+		goto out
 	}
 
 scan:
@@ -484,7 +519,11 @@ scan:
 
 		// read string key
 		if c != '"' {
-			err = d.mkError(ErrSyntax, "looking for beginning of object key string")
+			if c == 0 {
+				err = d.mkError(ErrUnexpectedEOF)
+			} else {
+				err = d.mkError(ErrSyntax, "looking for beginning of object key string")
+			}
 			break
 		}
 		if k, err = d.string(); err != nil {
@@ -493,7 +532,11 @@ scan:
 
 		// read colon before value
 		if c = d.skipSpaces(); c != ':' {
-			err = d.mkError(ErrSyntax, "after object key")
+			if c == 0 {
+				err = d.mkError(ErrUnexpectedEOF)
+			} else {
+				err = d.mkError(ErrSyntax, "after object key")
+			}
 			break
 		}
 
@@ -527,8 +570,14 @@ scan:
 		case '}':
 			goto out
 		case ',':
-			c = d.skipSpaces()
+			if c = d.skipSpaces(); c == 0 {
+				err = d.mkError(ErrUnexpectedEOF)
+				goto out
+			}
 			goto scan
+		case 0:
+			err = d.mkError(ErrUnexpectedEOF)
+			goto out
 		default:
 			err = d.mkError(ErrSyntax, "after object key:value pair")
 			goto out
@@ -561,6 +610,9 @@ func (d *Decoder) objectOrdered() (KVS, error) {
 	// if the object has no keys
 	if c = d.skipSpaces(); c == '}' {
 		goto out
+	} else if c == 0 {
+		err = d.mkError(ErrUnexpectedEOF)
+		goto out
 	}
 
 scan:
@@ -569,7 +621,11 @@ scan:
 
 		// read string key
 		if c != '"' {
-			err = d.mkError(ErrSyntax, "looking for beginning of object key string")
+			if c == 0 {
+				err = d.mkError(ErrUnexpectedEOF)
+			} else {
+				err = d.mkError(ErrSyntax, "looking for beginning of object key string")
+			}
 			break
 		}
 		if k, err = d.string(); err != nil {
@@ -578,7 +634,11 @@ scan:
 
 		// read colon before value
 		if c = d.skipSpaces(); c != ':' {
-			err = d.mkError(ErrSyntax, "after object key")
+			if c == 0 {
+				err = d.mkError(ErrUnexpectedEOF)
+			} else {
+				err = d.mkError(ErrSyntax, "after object key")
+			}
 			break
 		}
 
@@ -612,8 +672,14 @@ scan:
 		case '}':
 			goto out
 		case ',':
-			c = d.skipSpaces()
+			if c = d.skipSpaces(); c == 0 {
+				err = d.mkError(ErrUnexpectedEOF)
+				goto out
+			}
 			goto scan
+		case 0:
+			err = d.mkError(ErrUnexpectedEOF)
+			goto out
 		default:
 			err = d.mkError(ErrSyntax, "after object key:value pair")
 			goto out
@@ -625,10 +691,12 @@ out:
 	return obj, err
 }
 
-// returns the next char after white spaces
+// returns the next char after white spaces; returns 0 at end of input
 func (d *Decoder) skipSpaces() byte {
-	for d.pos < atomic.LoadInt64(&d.end) {
+	for {
 		switch c := d.next(); c {
+		case 0:
+			return 0
 		case '\n':
 			d.lineStart = d.pos
 			d.lineNo++
@@ -639,7 +707,6 @@ func (d *Decoder) skipSpaces() byte {
 			return c
 		}
 	}
-	return 0
 }
 
 // create syntax errors at current position, with optional context
