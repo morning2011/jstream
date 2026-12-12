@@ -244,6 +244,17 @@ func (d *Decoder) any() (interface{}, ValueType, error) {
 func (d *Decoder) string() (string, error) {
 	d.scratch.reset()
 
+	// Fast path: if the whole (unescaped) string is already buffered,
+	// return it with a single allocation, without copying through the
+	// scratch buffer one byte at a time.
+	if buf := d.available(); len(buf) > 0 {
+		if i, ok := scanPlainString(buf); ok {
+			s := string(buf[:i])
+			d.advance(i + 1)
+			return s, nil
+		}
+	}
+
 	var c = d.next()
 
 scan:
@@ -314,6 +325,22 @@ scan_u:
 	d.scratch.addRune(utf16.DecodeRune(r, r2))
 	c = d.next()
 	goto scan
+}
+
+// scanPlainString reports whether buf starts with a complete JSON string
+// body (the opening quote has already been consumed) containing no
+// escapes or control characters, followed by its closing quote. On
+// success it returns the index of the closing quote.
+func scanPlainString(buf []byte) (int, bool) {
+	for i, c := range buf {
+		switch {
+		case c == '"':
+			return i, true
+		case c == '\\' || c < 0x20:
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 // u4 reads four bytes following a \u escape
@@ -627,19 +654,32 @@ out:
 
 // returns the next char after white spaces
 func (d *Decoder) skipSpaces() byte {
-	for d.pos < atomic.LoadInt64(&d.end) {
-		switch c := d.next(); c {
-		case '\n':
-			d.lineStart = d.pos
-			d.lineNo++
-			continue
-		case ' ', '\t', '\r':
-			continue
-		default:
-			return c
+	for {
+		buf := d.available()
+		if len(buf) == 0 {
+			return 0
 		}
+		var i int
+		for i = 0; i < len(buf); i++ {
+			switch buf[i] {
+			case ' ', '\t', '\r':
+				continue
+			case '\n':
+				d.lineNo++
+				d.lineStart = d.pos + int64(i) + 1
+				continue
+			default:
+				// Consume the non-space char too, matching next(): the
+				// caller then reads it back through cur(). Copy it out
+				// first: advance publishes our position, after which the
+				// producer may recycle the underlying ring bytes.
+				c := buf[i]
+				d.advance(i + 1)
+				return c
+			}
+		}
+		d.advance(i)
 	}
-	return 0
 }
 
 // create syntax errors at current position, with optional context
